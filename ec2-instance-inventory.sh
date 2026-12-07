@@ -24,7 +24,11 @@ Options:
   -h, --help            Show this help
 
 Columns:
-  instanceID, name, instance-type, AMI-ID, AMI-name, platform-arch, ebs
+  instanceID, name, instance-type, AMI-ID, AMI-name, os-release, platform-arch, ebs
+
+  os-release is the installed system-release package version from SSM Inventory,
+  so it reflects in-place "dnf upgrade --releasever=..." patches. "-" when the
+  instance has no SSM Inventory data or no system-release package (non-AL2023).
 EOF
 }
 
@@ -57,7 +61,8 @@ INSTANCES_FILE="$(mktemp "${TMPDIR}/ec2-instances.XXXXXX")"
 AMI_FILE="$(mktemp "${TMPDIR}/ec2-amis.XXXXXX")"
 VOLUMES_FILE="$(mktemp "${TMPDIR}/ec2-volumes.XXXXXX")"
 SORTED_FILE="$(mktemp "${TMPDIR}/ec2-sorted.XXXXXX")"
-trap 'rm -f "$INSTANCES_FILE" "$AMI_FILE" "$VOLUMES_FILE" "$SORTED_FILE"' EXIT
+OS_RELEASE_FILE="$(mktemp "${TMPDIR}/ec2-os-release.XXXXXX")"
+trap 'rm -f "$INSTANCES_FILE" "$AMI_FILE" "$VOLUMES_FILE" "$SORTED_FILE" "$OS_RELEASE_FILE"' EXIT
 
 aws_cmd ec2 describe-instances \
   --filters Name=instance-state-name,Values=running \
@@ -83,13 +88,39 @@ else
   : > "$VOLUMES_FILE"
 fi
 
-awk -F'\t' -v vol_file="$VOLUMES_FILE" '
+# One call per instance: get-inventory cannot return AWS:Application content.
+# The column is optional: a failed call (no SSM agent, missing permission) only blanks its cell.
+os_release_of() {
+  local version
+  if ! version="$(aws_cmd ssm list-inventory-entries --instance-id "$1" --type-name AWS:Application \
+    --filters Key=Name,Values=system-release,Type=Equal \
+    --query 'Entries[0].Version' --output text 2>/dev/null)"; then
+    echo "Warning: os-release lookup failed for $1" >&2
+    return 0
+  fi
+  printf '%s\t%s\n' "$1" "$version"
+}
+# Parallel lookups can hit SSM throttling; adaptive retries back off instead of blanking cells.
+export AWS_RETRY_MODE="${AWS_RETRY_MODE:-adaptive}" AWS_MAX_ATTEMPTS="${AWS_MAX_ATTEMPTS:-5}"
+export REGION
+export -f aws_cmd os_release_of
+cut -f1 "$INSTANCES_FILE" | xargs -P 8 -I{} bash -c 'os_release_of "$1"' _ {} > "$OS_RELEASE_FILE"
+if ! grep -q $'\t[0-9]' "$OS_RELEASE_FILE"; then
+  echo "Warning: no SSM Inventory data found; check ssm:ListInventoryEntries and inventory collection." >&2
+fi
+
+awk -F'\t' -v vol_file="$VOLUMES_FILE" -v os_file="$OS_RELEASE_FILE" '
   BEGIN {
     while ((getline line < vol_file) > 0) {
       split(line, parts, "\t")
       vol_info[parts[1]] = parts[3] "GiB " parts[2]
     }
     close(vol_file)
+    while ((getline line < os_file) > 0) {
+      split(line, parts, "\t")
+      if (parts[2] != "" && parts[2] != "None") os_release[parts[1]] = parts[2]
+    }
+    close(os_file)
   }
   NR == FNR {
     ami_name[$1] = $2
@@ -113,23 +144,24 @@ awk -F'\t' -v vol_file="$VOLUMES_FILE" '
       }
       if (ebs_parts != "") ebs = ebs_parts
     }
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, $1, $3, $4, ami_name[$4], platform_arch, ebs
+    os = ($1 in os_release) ? os_release[$1] : "-"
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, $1, $3, $4, ami_name[$4], os, platform_arch, ebs
   }
 ' "$AMI_FILE" "$INSTANCES_FILE" | sort -t$'\t' -k1,1f > "$SORTED_FILE"
 
 case "$OUTPUT" in
   csv)
-    echo "instanceID,name,instance-type,AMI-ID,AMI-name,platform-arch,ebs"
-    awk -F'\t' '{printf "%s,%s,%s,%s,%s,%s,%s\n", $2, $1, $3, $4, $5, $6, $7}' "$SORTED_FILE"
+    echo "instanceID,name,instance-type,AMI-ID,AMI-name,os-release,platform-arch,ebs"
+    awk -F'\t' '{printf "%s,%s,%s,%s,%s,%s,%s,%s\n", $2, $1, $3, $4, $5, $6, $7, $8}' "$SORTED_FILE"
     ;;
   markdown|table)
-    echo "| instanceID | name | instance-type | AMI-ID | AMI-name | platform-arch | ebs |"
-    echo "|---|---|---|---|---|---|---|"
+    echo "| instanceID | name | instance-type | AMI-ID | AMI-name | os-release | platform-arch | ebs |"
+    echo "|---|---|---|---|---|---|---|---|"
     awk -F'\t' '{
       for (i = 1; i <= NF; i++) {
         gsub(/\|/, "\\|", $i)
       }
-      printf "| %s | %s | %s | %s | %s | %s | %s |\n", $2, $1, $3, $4, $5, $6, $7
+      printf "| %s | %s | %s | %s | %s | %s | %s | %s |\n", $2, $1, $3, $4, $5, $6, $7, $8
     }' "$SORTED_FILE"
     ;;
   *)
